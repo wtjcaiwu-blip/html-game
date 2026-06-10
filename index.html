@@ -1,0 +1,1428 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>回声迷途 - Echo Labyrinth</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0a0a0f; color: #c8c8d4;
+    font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+    min-height: 100vh; display: flex; flex-direction: column;
+    align-items: center; justify-content: flex-start;
+  }
+  #game { width: 100%; max-width: 720px; padding: 16px; min-height: 100vh; display: flex; flex-direction: column; }
+  #header {
+    background: linear-gradient(135deg, #1a1a2e, #16213e);
+    border: 1px solid #2a2a4a; border-radius: 8px;
+    padding: 12px 16px; margin-bottom: 10px; text-align: center;
+  }
+  #scene-title { font-size: 18px; font-weight: bold; color: #e0c080; letter-spacing: 2px; }
+  #subtitle { font-size: 11px; color: #666; margin-top: 2px; }
+  #status-bar {
+    display: flex; gap: 12px; margin-bottom: 10px; font-size: 12px;
+    background: #111; border-radius: 6px; padding: 8px 12px; border: 1px solid #222;
+  }
+  #status-bar span { color: #888; }
+  #status-bar .val { color: #e06060; font-weight: bold; margin-left: 4px; }
+  #content {
+    flex: 1; background: #0d0d18; border: 1px solid #222; border-radius: 8px;
+    padding: 16px; margin-bottom: 10px; overflow-y: auto; max-height: 50vh;
+    line-height: 1.8; font-size: 15px; white-space: pre-wrap; color: #b0b0c0;
+  }
+  #content .highlight { color: #e0c080; font-weight: bold; }
+  #content .danger { color: #e06060; }
+  #content .item { color: #60c0e0; }
+  #options {
+    display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px;
+  }
+  #options button {
+    background: linear-gradient(135deg, #1a1a2e, #1e1e36);
+    border: 1px solid #333366; border-radius: 6px; color: #c0c0d0;
+    padding: 12px 16px; font-size: 14px; cursor: pointer; text-align: left;
+    transition: all 0.15s ease; font-family: inherit;
+  }
+  #options button:hover {
+    background: linear-gradient(135deg, #2a2a4e, #2e2e56);
+    border-color: #5555aa; color: #ffffff;
+  }
+  #options button:active {
+    transform: scale(0.98); background: #333366;
+  }
+  #options button:disabled { opacity: 0.4; cursor: not-allowed; }
+  #audio-indicator {
+    font-size: 11px; color: #555; text-align: center; margin-bottom: 6px;
+    height: 18px; display: flex; align-items: center; justify-content: center; gap: 6px;
+  }
+  #audio-indicator.playing { color: #60a060; }
+  #audio-indicator.error { color: #a06060; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: #555; display: inline-block; }
+  .dot.active { background: #60a060; animation: pulse 0.8s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
+  #restart {
+    background: transparent; border: 1px solid #333; color: #666;
+    padding: 8px; border-radius: 4px; cursor: pointer; font-size: 12px; align-self: center;
+    margin-top: 8px; font-family: inherit;
+  }
+  #restart:hover { border-color: #666; color: #aaa; }
+  @media (max-width: 480px) {
+    #scene-title { font-size: 15px; }
+    #content { font-size: 14px; max-height: 40vh; }
+    #options button { padding: 10px 12px; font-size: 13px; }
+  }
+</style>
+</head>
+<body>
+<div id="game">
+  <div id="header">
+    <div id="scene-title">回声迷途</div>
+    <div id="subtitle">Echo Labyrinth</div>
+  </div>
+  <div id="status-bar">
+    <span>❤ 生命 <span class="val" id="hp">100</span></span>
+    <span>🎒 背包 <span class="val" id="bag">空</span></span>
+    <span>📍 步数 <span class="val" id="steps">0</span></span>
+  </div>
+  <div id="audio-indicator"><span class="dot"></span> 音效就绪</div>
+  <div id="content"></div>
+  <div id="options"></div>
+  <button id="restart" onclick="restartGame()">重新开始</button>
+</div>
+
+<script>
+// ==================== 游戏引擎 ====================
+const BASE_PATH = '声音制作作业3素材/检索分类/';
+let gameState = { hp: 100, inventory: [], steps: 0, visited: {}, audioPattern: null };
+let currentAudio = null;
+let audioCache = {};
+let currentSceneId = null;
+
+function updateStatus() {
+  document.getElementById('hp').textContent = gameState.hp;
+  document.getElementById('bag').textContent = gameState.inventory.length === 0 ? '空' : gameState.inventory.join(', ');
+  document.getElementById('steps').textContent = gameState.steps;
+}
+
+function addItem(item) { if (!gameState.inventory.includes(item)) gameState.inventory.push(item); updateStatus(); }
+function hasItem(item) { return gameState.inventory.includes(item); }
+function removeItem(item) { gameState.inventory = gameState.inventory.filter(i => i !== item); updateStatus(); }
+function damage(n) { gameState.hp = Math.max(0, gameState.hp - n); updateStatus(); if (gameState.hp <= 0) goToScene('death'); }
+function heal(n) { gameState.hp = Math.min(100, gameState.hp + n); updateStatus(); }
+function stepCount() { gameState.steps++; updateStatus(); }
+
+// Audio system: try multiple filename patterns to find the first playable WAV
+async function playSceneAudio(sceneFolder) {
+  stopAudio();
+  const patterns = [];
+  // Try up to 99 tracks with various formats
+  for (let t = 1; t <= 99; t++) {
+    patterns.push(`Track${String(t).padStart(2, '0')}.wav`);   // Track01.wav
+    patterns.push(`Track ${String(t).padStart(2, '0')}.wav`);  // Track 01.wav
+    patterns.push(`Track ${t}.wav`);                             // Track 1.wav
+  }
+  
+  // Reduce attempts: try common track numbers first (1-20, then strategic)
+  const priority = [];
+  for (let t = 1; t <= 20; t++) {
+    priority.push(`Track${String(t).padStart(2, '0')}.wav`);
+    priority.push(`Track ${String(t).padStart(2, '0')}.wav`);
+    priority.push(`Track ${t}.wav`);
+  }
+  // Then try higher numbers that might exist
+  for (let t = 21; t <= 99; t++) {
+    priority.push(`Track${String(t).padStart(2, '0')}.wav`);
+    priority.push(`Track ${String(t).padStart(2, '0')}.wav`);
+  }
+  
+  const indicator = document.getElementById('audio-indicator');
+  indicator.className = '';
+  indicator.innerHTML = '<span class="dot"></span> 加载音效...';
+  
+  // Check cache first
+  if (audioCache[sceneFolder]) {
+    return playAudioFile(BASE_PATH + sceneFolder + '/' + audioCache[sceneFolder], indicator);
+  }
+  
+  // Try each filename pattern
+  for (const fname of priority) {
+    const url = BASE_PATH + sceneFolder + '/' + fname;
+    try {
+      const result = await tryLoadAudio(url, indicator);
+      if (result) {
+        audioCache[sceneFolder] = fname;
+        return result;
+      }
+    } catch(e) { /* continue trying */ }
+    // Small delay to avoid overwhelming the browser
+    await sleep(10);
+  }
+  
+  // If we get here, no audio found
+  indicator.className = 'error';
+  indicator.innerHTML = '<span class="dot" style="background:#a06060"></span> 该场景无可用音效文件';
+  return null;
+}
+
+function tryLoadAudio(url, indicator) {
+  return new Promise((resolve) => {
+    const audio = new Audio();
+    audio.volume = 0.7;
+    audio.preload = 'auto';
+    let resolved = false;
+    
+    const cleanup = () => {
+      audio.removeEventListener('canplaythrough', onCanPlay);
+      audio.removeEventListener('error', onError);
+      audio.removeEventListener('loadeddata', onCanPlay);
+    };
+    
+    const onCanPlay = () => {
+      if (resolved) return;
+      resolved = true;
+      cleanup();
+      indicator.className = 'playing';
+      indicator.innerHTML = '<span class="dot active"></span><span class="dot active"></span><span class="dot active"></span> 播放中';
+      currentAudio = audio;
+      audio.play().catch(() => {});
+      audio.addEventListener('ended', () => {
+        indicator.className = '';
+        indicator.innerHTML = '<span class="dot"></span> 音效结束';
+      });
+      resolve(true);
+    };
+    
+    const onError = () => {
+      if (resolved) return;
+      resolved = true;
+      cleanup();
+      resolve(false);
+    };
+    
+    audio.addEventListener('canplaythrough', onCanPlay, { once: false });
+    audio.addEventListener('loadeddata', onCanPlay, { once: false });
+    audio.addEventListener('error', onError, { once: false });
+    
+    audio.src = url;
+    audio.load();
+    
+    // Timeout fallback
+    setTimeout(() => {
+      if (!resolved) {
+        resolved = true;
+        cleanup();
+        resolve(false);
+      }
+    }, 3000);
+  });
+}
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+function playAudioFile(url, indicator) {
+  return new Promise((resolve) => {
+    const audio = new Audio();
+    audio.volume = 0.7;
+    audio.src = url;
+    let resolved = false;
+    
+    audio.addEventListener('canplaythrough', () => {
+      if (resolved) return;
+      resolved = true;
+      indicator.className = 'playing';
+      indicator.innerHTML = '<span class="dot active"></span><span class="dot active"></span><span class="dot active"></span> 播放中';
+      currentAudio = audio;
+      audio.play().catch(() => {});
+      audio.addEventListener('ended', () => {
+        indicator.className = '';
+        indicator.innerHTML = '<span class="dot"></span> 音效结束';
+      });
+      resolve(true);
+    }, { once: true });
+    
+    audio.addEventListener('error', () => {
+      if (resolved) return;
+      resolved = true;
+      indicator.className = 'error';
+      indicator.innerHTML = '<span class="dot" style="background:#a06060"></span> 音效加载失败';
+      resolve(false);
+    }, { once: true });
+    
+    audio.load();
+    setTimeout(() => { if (!resolved) { resolved = true; resolve(false); } }, 3000);
+  });
+}
+
+function stopAudio() {
+  if (currentAudio) {
+    currentAudio.pause();
+    currentAudio.currentTime = 0;
+    currentAudio = null;
+  }
+}
+
+// Scene system
+function goToScene(sceneId) {
+  const scene = SCENES[sceneId];
+  if (!scene) { console.error('Scene not found:', sceneId); return; }
+  
+  currentSceneId = sceneId;
+  gameState.visited[sceneId] = (gameState.visited[sceneId] || 0) + 1;
+  stepCount();
+  
+  // Update header
+  document.getElementById('scene-title').textContent = scene.title || sceneId;
+  
+  // Process text with variables
+  let text = scene.text || '';
+  text = text.replace(/\{hp\}/g, gameState.hp);
+  text = text.replace(/\{steps\}/g, gameState.steps);
+  
+  // Render content
+  document.getElementById('content').innerHTML = formatText(text);
+  
+  // Render options
+  const optionsDiv = document.getElementById('options');
+  optionsDiv.innerHTML = '';
+  if (scene.options) {
+    scene.options.forEach(opt => {
+      if (opt.condition && !opt.condition()) return;
+      const btn = document.createElement('button');
+      btn.textContent = (opt.label || opt.text);
+      btn.addEventListener('click', () => {
+        stopAudio();
+        if (opt.action) opt.action();
+        if (opt.next) goToScene(opt.next);
+      });
+      optionsDiv.appendChild(btn);
+    });
+  }
+  
+  // Play audio
+  playSceneAudio(scene.folder || sceneId);
+  
+  // Scroll to top
+  document.getElementById('content').scrollTop = 0;
+  
+  updateStatus();
+}
+
+function formatText(text) {
+  return text
+    .replace(/\[(.*?)\]/g, '<span class="highlight">$1</span>')
+    .replace(/\{(.*?)\}/g, '<span class="item">$1</span>')
+    .replace(/\*(.*?)\*/g, '<span class="danger">$1</span>');
+}
+
+// ==================== 剧情数据 ====================
+const SCENES = {
+  // ===== 序幕：觉醒 =====
+  'start': {
+    title: '回声迷途',
+    folder: '01-开场黑幕音效',
+    text: `黑暗。
+无尽的黑暗。
+
+你漂浮在虚无中，没有声音，没有光，没有触感。你甚至不确定自己是否还存在。
+
+然后——
+一个细微的声响穿透了寂静。
+
+你感到自己正在下沉，朝着那个声音的方向坠落。
+
+[睁开双眼。]`,
+    options: [
+      { label: '▶ 睁开眼睛', next: 'darkroom' }
+    ]
+  },
+
+  'darkroom': {
+    title: '漆黑的房间',
+    folder: '75-房间黑幕',
+    text: `你猛地睁开眼。
+
+周围一片漆黑。你躺在一个冰冷的地面上，空气中弥漫着灰尘和遗忘的气味。
+
+你伸出手，什么也摸不到。这个房间似乎很大，又似乎很小——在黑暗中，空间失去了意义。
+
+你的心跳在耳边回响。`,
+    options: [
+      { label: '🔍 摸索寻找开关', next: 'find_switch' },
+      { label: '🗣 大声呼喊', next: 'shout' },
+      { label: '🧘 保持冷静，静静倾听', next: 'listen_dark' }
+    ]
+  },
+
+  'find_switch': {
+    title: '寻找开关',
+    folder: '40-开关',
+    text: `你沿着墙壁摸索。手指触到冰冷的混凝土，粗糙的纹理让你确认这是真实存在的表面。
+
+突然，你的指尖碰到了一个凸起。
+
+[一个老式的拨动开关。]
+
+你深吸一口气，按下了它。`,
+    options: [
+      { label: '⚡ 按下开关', next: 'room_lit' }
+    ]
+  },
+
+  'room_lit': {
+    title: '房间亮起',
+    folder: '69-室内',
+    text: `荧光灯闪烁了几下，然后稳定地亮了起来。
+
+你发现自己在一间陈旧的公寓房间里。墙纸已经泛黄卷边，地板上有模糊的水渍痕迹。
+
+房间里有一张床、一张桌子、一把椅子。桌上有一台老式打字机，旁边放着一杯已经凉透的咖啡。
+
+窗外灰蒙蒙的，看不清外面的世界。`,
+    options: [
+      { label: '🪟 走到窗边查看', next: 'window_view' },
+      { label: '📝 检查桌子上的打字机', next: 'typewriter' },
+      { label: '🚪 尝试开门出去', next: 'door_locked' }
+    ]
+  },
+
+  'shout': {
+    title: '呼喊',
+    folder: '09-空房间空洗衣房',
+    text: `你大声呼喊，声音在空旷的房间里回荡，逐渐消散。
+
+没有回应。只有你自己的回声。
+
+但在这片寂静中，你听到了另一个微弱的声响——像是[水滴落在地板上的声音]。`,
+    options: [
+      { label: '💧 循着水滴声走去', next: 'water_drip' },
+      { label: '🔍 继续摸索墙壁寻找开关', next: 'find_switch' }
+    ]
+  },
+
+  'listen_dark': {
+    title: '倾听黑暗',
+    folder: '09-空房间空洗衣房',
+    text: `你闭上眼睛，让自己的呼吸慢慢平缓下来。
+
+在绝对的黑暗中，你的听觉变得异常敏锐。你听到了：
+
+远处[屋檐滴水的声音]——规律的，像是在为某种仪式计数。
+
+还有，一阵若有若无的[风声]，似乎来自这个房间的某处裂缝。`,
+    options: [
+      { label: '💧 追随水滴声', next: 'water_drip' },
+      { label: '🌬 寻找风的来源', next: 'find_switch' }
+    ]
+  },
+
+  'water_drip': {
+    title: '屋檐滴水',
+    folder: '22-屋檐滴水',
+    text: `你循着水滴声走去。那声音越来越清晰——
+
+滴答。滴答。滴答。
+
+水滴从天花板的裂缝中渗出，在地板上形成了一个小小的水洼。水洼中倒映着一丝微弱的光。
+
+你抬头看向天花板，发现裂缝旁边有一个[通风口]。`,
+    options: [
+      { label: '🔧 尝试打开通风口', next: 'vent_escape' },
+      { label: '💡 先找到光源', next: 'find_switch' },
+      { label: '🤔 仔细观察水洼', next: 'puddle_observe' }
+    ]
+  },
+
+  'puddle_observe': {
+    title: '水滴落地',
+    folder: '43-水滴落地',
+    text: `你蹲下身，仔细观察地上的水洼。
+
+水面如镜。你看到自己的倒影——模糊的、破碎的，像是被无数层玻璃隔开。
+
+水面突然泛起涟漪。一滴水滴从天花板落下，打破了镜面。
+
+在那破碎的瞬间，你看到了[一张模糊的面孔]——那不是你的脸。
+
+你猛地抬起头，四下无人。`,
+    options: [
+      { label: '🔍 在房间中继续搜索', next: 'find_switch' },
+      { label: '👻 保持警惕，寻找出口', next: 'door_locked' }
+    ]
+  },
+
+  'vent_escape': {
+    title: '通风口',
+    folder: '40-开关',
+    text: `通风口的格栅已经生锈，但你用力一推，它竟然松动了。
+
+你爬进狭窄的通风管道，金属在你的膝盖下发出刺耳的嘎吱声。
+
+管道向下倾斜，你开始滑落——
+
+[你坠入了一个更大的房间。]`,
+    options: [
+      { label: '⬇ 继续前进', next: 'room_lit' }
+    ]
+  },
+
+  'window_view': {
+    title: '窗外',
+    folder: '10-外景飘毛毛雨',
+    text: `你走到窗前。玻璃上凝结着一层薄雾，你用袖子擦出一小块透明区域。
+
+外面在下着[细密的毛毛雨]。灰白色的天空低垂，像一块湿透的毛毯。
+
+你看到楼下有一条[公园小路]，蜿蜒延伸，消失在一片树林中。
+
+远处，隐约可以看到工业区的烟囱。`,
+    options: [
+      { label: '🌳 打破窗户，前往公园', next: 'park_path', action: () => damage(5) },
+      { label: '🏭 留意工业区方向', next: 'industrial_view' },
+      { label: '📝 还是先检查房间', next: 'typewriter' }
+    ]
+  },
+
+  'industrial_view': {
+    title: '工业区远景',
+    folder: '38-空镜远景工业区',
+    text: `你将目光投向远方的工业区。
+
+灰色的烟囱像墓碑一样矗立在天际线上。没有烟，没有火光——那里似乎已经[废弃很久了]。
+
+但你能感觉到，有什么东西在那里等待着。`,
+    options: [
+      { label: '🌳 先探索公园', next: 'park_path', action: () => damage(5) },
+      { label: '📝 检查桌子上的东西', next: 'typewriter' }
+    ]
+  },
+
+  'typewriter': {
+    title: '打字机',
+    folder: '21-敲键盘',
+    text: `桌子上是一台老式打字机。尽管落满了灰尘，键盘上的字母仍然清晰可辨。
+
+打字机里夹着一张纸，上面已经打了一些字，但你认不出那是什么语言。
+
+你按下了一个键。
+
+咔嗒。
+
+清脆而确定的声响。在这个寂静的房间里，它像一声惊雷。`,
+    options: [
+      { label: '⌨ 继续打字，看会发生什么', next: 'typing_search' },
+      { label: '🪟 窗外似乎更重要', next: 'window_view' },
+      { label: '🚪 试着开门出去', next: 'door_locked' }
+    ]
+  },
+
+  'typing_search': {
+    title: '搜索真相',
+    folder: '62-打字搜索',
+    text: `你开始在打字机上敲击。起初是随机的字母，但渐渐地，你的手指似乎被某种力量引导着。
+
+你发现自己在打出一段话：
+
+"我自愿参与回声实验。我明白我将失去记忆，但我相信真相会在声音中重现。"
+
+下面是一个签名——[你的名字]。
+
+这是你写的。你曾经在这里，做过某种实验。`,
+    options: [
+      { label: '🧠 努力回想实验的内容', next: 'flashback1' },
+      { label: '🚪 带着线索离开房间', next: 'door_unlocked' }
+    ]
+  },
+
+  'flashback1': {
+    title: '闪回',
+    folder: '54-一直闪回',
+    text: `一阵剧烈的头痛袭来。
+
+画面像碎玻璃一样在你脑海中闪过——
+
+你看到一个[实验室]。白色的墙壁。闪烁的屏幕。
+你看到一个[场记板]合上的瞬间。
+你听到[钢琴的一个音符]——低沉而悠长。
+你感到有什么东西从你的记忆中被[抽走了]。
+
+你跪倒在地，大口喘气。`,
+    options: [
+      { label: '💊 努力恢复', next: 'door_unlocked', action: () => { damage(15); heal(5); } }
+    ]
+  },
+
+  'door_locked': {
+    title: '门锁着',
+    folder: '40-开关',
+    text: `你转动门把手——锁着的。
+
+需要找到钥匙，或者想别的办法离开这里。`,
+    options: [
+      { label: '🔍 搜索房间找钥匙', next: 'search_room' },
+      { label: '🪟 尝试从窗户出去', next: 'window_view' }
+    ]
+  },
+
+  'door_unlocked': {
+    title: '门开了',
+    folder: '40-开关',
+    text: `门把手转动了。锁芯发出清脆的咔嗒声。
+
+门缓缓打开，一条昏暗的走廊出现在你面前。
+
+走廊尽头有微弱的光。你能听到远处传来[模糊的人声]。`,
+    options: [
+      { label: '🚶 走出房间，进入走廊', next: 'hallway' }
+    ]
+  },
+
+  'search_room': {
+    title: '搜索房间',
+    folder: '09-空房间空洗衣房',
+    text: `你仔细搜索房间的每一个角落。
+
+在床垫下面，你找到了一张[磁卡]，上面印着一个符号。
+在抽屉里，有一把[生锈的钥匙]。
+在衣柜中，你发现了一件[旧外套]——口袋里有一张纸条。`,
+    options: [
+      { label: '🔑 用钥匙开门', next: 'door_unlocked', action: () => addItem('钥匙') },
+      { label: '📄 阅读纸条', next: 'read_note' },
+      { label: '🪟 从窗户出去', next: 'window_view' }
+    ]
+  },
+
+  'read_note': {
+    title: '纸条',
+    folder: '20-风吹书页翻动',
+    text: `纸条上写着：
+
+"如果你读到这个，说明实验已经开始了。
+你的记忆被分散在不同的声音中。
+找到它们。每一个声音都是一块拼图。
+公园——街道——铁路——工厂——水域——教堂。
+按这个顺序走。
+不要回头。"
+
+纸条在你手中开始泛黄、碎裂。`,
+    options: [
+      { label: '🔑 拿钥匙开门出发', next: 'door_unlocked', action: () => addItem('钥匙') },
+      { label: '🗺 记住路线', next: 'door_unlocked', action: () => addItem('路线图') }
+    ]
+  },
+
+  // ===== 第一章：走廊与出口 =====
+  'hallway': {
+    title: '走廊',
+    folder: '69-室内',
+    text: `走廊很长，两边是更多的门——都关着。
+
+有些门后面传来[奇怪的声音]：打字声、电子游戏声、水滴声……
+
+走廊尽头有一扇门，上面写着"出口"。`,
+    options: [
+      { label: '🚪 直接走向出口', next: 'outside_rain' },
+      { label: '👂 停在某扇门前倾听', next: 'hallway_listen' },
+      { label: '🔍 检查墙壁上的东西', next: 'hallway_graffiti' }
+    ]
+  },
+
+  'hallway_listen': {
+    title: '偷听',
+    folder: '52-马赛克音效',
+    text: `你靠近一扇门，将耳朵贴在门上。
+
+里面传来[电子游戏的声音]——有人在玩手机游戏。
+另一扇门后，[电视的静电噪声]沙沙作响。
+还有一扇，[洗衣机在运转]——重复、单调、令人安心的节奏。
+
+这个世界似乎并不像你想的那样空旷。`,
+    options: [
+      { label: '🚪 前往出口', next: 'outside_rain' }
+    ]
+  },
+
+  'hallway_graffiti': {
+    title: '墙上的涂鸦',
+    folder: '47-喷漆',
+    text: `走廊的墙壁上覆盖着层层叠叠的涂鸦。
+
+色彩斑斓但内容诡异——扭曲的面孔、颠倒的文字、螺旋形的符号。
+
+你注意到一行用红色喷漆写下的字：
+
+"声音是记忆的锚。"`,
+    options: [
+      { label: '🚪 继续走向出口', next: 'outside_rain' }
+    ]
+  },
+
+  // ===== 第二章：外面的世界 =====
+  'outside_rain': {
+    title: '走出大楼',
+    folder: '10-外景飘毛毛雨',
+    text: `你推开出口的门。
+
+[细密的雨丝]迎面扑来。空气清冷而新鲜——你已经很久没有呼吸到这样的空气了。
+
+你站在一栋老式公寓楼的门口。面前是一条湿漉漉的街道。
+
+左边：通往[公园]的小路，树林在雨中摇曳。
+右边：通往[市区]的大街，隐约能看到人流。
+前方：一条通往[铁路]的岔路。`,
+    options: [
+      { label: '🌳 走向公园', next: 'park_path' },
+      { label: '🏙 走向市区街道', next: 'city_street' },
+      { label: '🚂 走向铁路方向', next: 'railway_edge' }
+    ]
+  },
+
+  'park_path': {
+    title: '公园小路',
+    folder: '42-公园小路空镜',
+    text: `你走在公园的小径上。雨已经停了，地面仍然湿润。
+
+两侧的树木高大而沉静，像是守护着某种古老的秘密。脚下落叶发出轻轻的声音。
+
+前方有一张长椅，旁边是一棵老橡树。`,
+    options: [
+      { label: '🪑 在长椅上坐下休息', next: 'park_rest' },
+      { label: '🍂 跟随落叶的方向', next: 'leaves_wind' },
+      { label: '🏙 折返回市区方向', next: 'city_street' }
+    ]
+  },
+
+  'park_rest': {
+    title: '公园静坐',
+    folder: '34-公园静坐',
+    text: `你在长椅上坐下。微风拂过面颊，带着雨后泥土的气息。
+
+鸟鸣声从树梢传来。你闭上眼睛，让自己沉浸在自然的交响乐中。
+
+当你再次睁开眼时，你发现长椅旁边[有什么东西在发光]。`,
+    options: [
+      { label: '✨ 查看发光物体', next: 'park_item', action: () => addItem('发光碎片') },
+      { label: '🍂 继续前行', next: 'leaves_wind' }
+    ]
+  },
+
+  'park_item': {
+    title: '发光碎片',
+    folder: '05-露珠',
+    text: `你在长椅下发现了一个玻璃瓶，里面装着发光的液体。
+
+瓶颈上挂着一张标签："记忆溶液 #42"
+
+你小心地收起了它。`,
+    options: [
+      { label: '🍂 跟随落叶继续', next: 'leaves_wind' }
+    ]
+  },
+
+  'leaves_wind': {
+    title: '风吹树叶',
+    folder: '29-风吹树叶飘',
+    text: `一阵风吹过，[树叶纷纷飘落]。它们在风中旋转，像是在跳一支无声的舞蹈。
+
+你注意到落叶汇聚的方向——它们都朝着公园深处飘去，那里有一个[健身区]。
+
+不远处，你能看到铁丝网围栏后面是[铁路]。`,
+    options: [
+      { label: '🏋 去健身区查看', next: 'park_exercise' },
+      { label: '🚂 翻过围栏去铁路', next: 'railway_edge', action: () => damage(5) },
+      { label: '🍂 追逐落叶', next: 'leaf_chase' }
+    ]
+  },
+
+  'leaf_chase': {
+    title: '落叶纷纷',
+    folder: '44-落叶落下',
+    text: `你追随着落叶的脚步。树叶在风中飞舞，最终落在了一把[户外的椅子上]。
+
+椅子上覆盖着落叶，仿佛已经很久没有人坐过了。
+
+但椅子旁边的地面上，[有什么被踩过的痕迹]。`,
+    options: [
+      { label: '🪑 坐在椅子上观察四周', next: 'chair_outside' },
+      { label: '👣 追踪脚印', next: 'puddle_step' }
+    ]
+  },
+
+  'chair_outside': {
+    title: '落叶中的椅子',
+    folder: '64-椅子室外落叶随风飘',
+    text: `你在被落叶覆盖的椅子上坐下。
+
+风吹过，你听到远处传来[衣服在晾衣绳上飘动的声音]。
+
+在这一刻的宁静中，你感到有什么记忆正在慢慢浮现——关于风、关于阳光、关于某个[被遗忘的午后]。`,
+    options: [
+      { label: '👕 走向晾衣服的地方', next: 'clothes_wind' },
+      { label: '👣 追踪脚印', next: 'puddle_step' }
+    ]
+  },
+
+  'clothes_wind': {
+    title: '飘动的衣服',
+    folder: '51-风吹晒着的衣服',
+    text: `晾衣绳上的衣服在风中[轻轻飘动]，像是在对你招手。
+
+你注意到其中一件衣服的口袋里有什么东西——[一张磁卡]。
+
+磁卡上写着："访问等级 2 - 实验室B区"`,
+    options: [
+      { label: '💳 取走磁卡', next: 'puddle_step', action: () => addItem('磁卡-B区') },
+      { label: '🏙 返回市区方向', next: 'city_street' }
+    ]
+  },
+
+  'puddle_step': {
+    title: '踩过水坑',
+    folder: '45-人踩过水坑',
+    text: `你沿着泥泞的脚印前行，踩过一个个[积水的小坑]。
+
+脚印通向公园的边缘——那里有一扇破旧的铁门，门外就是[铁路线]。`,
+    options: [
+      { label: '🚂 穿过铁门前往铁路', next: 'railway_edge' },
+      { label: '🏋 先去健身区看看', next: 'park_exercise' }
+    ]
+  },
+
+  'park_exercise': {
+    title: '健身器材',
+    folder: '30-公园铁制健身器材转动',
+    text: `公园的健身区里，[生锈的器材在风中吱嘎作响]。
+
+有一个旋转轮盘在缓慢转动，仿佛刚刚有人用过。
+
+轮盘下面压着一张纸条，上面画着简单的路线图：从公园到铁路，再到市区。`,
+    options: [
+      { label: '🗺 记下路线', next: 'railway_edge', action: () => addItem('健身区路线图') },
+      { label: '🚂 直接去铁路', next: 'railway_edge' }
+    ]
+  },
+
+  // ===== 第三章：铁路 =====
+  'railway_edge': {
+    title: '铁路边',
+    folder: '03-铁路边',
+    text: `你来到了铁路旁。铁轨在雨中闪着冷光，向两端无限延伸。
+
+这是一个废弃的货运站。信号灯早已熄灭，但你能听到远处传来[火车运行的轰隆声]。
+
+空气中弥漫着铁锈和机油的味道。`,
+    options: [
+      { label: '🚂 沿着铁路向声音方向走', next: 'train_running' },
+      { label: '🏭 穿过铁路去工业区', next: 'industrial_zone' },
+      { label: '🏙 折返回市区', next: 'city_street' }
+    ]
+  },
+
+  'train_running': {
+    title: '火车经过',
+    folder: '46-火车运行中远处',
+    text: `你沿着铁路前行。火车的轰隆声越来越近。
+
+一列[内燃机车从远处驶来]，车头灯刺破雾霭。
+
+它没有停下的意思——速度很快，带着一股灼热的气流从你身边呼啸而过。
+
+铁轨在震动。你的心跳与这节奏融为一体。`,
+    options: [
+      { label: '🚃 尝试抓住火车', next: 'train_grab', action: () => damage(20) },
+      { label: '🏭 火车走后穿越铁路去工业区', next: 'industrial_zone' },
+      { label: '↩ 原路返回', next: 'railway_edge2' }
+    ]
+  },
+
+  'train_grab': {
+    title: '扒火车',
+    folder: '65-内燃火车运行向前运行俯拍',
+    text: `你纵身一跃，抓住了火车最后一节车厢的扶手。
+
+金属冰冷刺骨。风在你耳边呼啸。铁轨在脚下飞快后退。
+
+你从高处俯瞰大地——[灰蒙的天空]下，城市像一块棋盘展开。
+
+火车正在驶向一片[工业废土]。`,
+    options: [
+      { label: '🏭 在工业区附近跳下', next: 'industrial_zone', action: () => damage(15) },
+      { label: '🚂 继续乘火车看它去哪里', next: 'train_mystery' }
+    ]
+  },
+
+  'train_mystery': {
+    title: '未知的终点',
+    folder: '65-内燃火车运行向前运行俯拍',
+    text: `火车继续向前。窗外的风景变得越来越荒凉。
+
+工厂。废墟。废弃的游乐场。一个干涸的湖泊。
+
+最终，火车驶入了一个隧道——一片彻底的黑暗。`,
+    options: [
+      { label: '⬛ 在黑暗中等待', next: 'dark_tunnel' }
+    ]
+  },
+
+  'dark_tunnel': {
+    title: '黑暗隧道',
+    folder: '75-房间黑幕',
+    text: `黑暗。又是黑暗。
+
+但这次不一样——你能听到隧道深处有[人的声音]。
+
+那声音在唱歌。一首你似乎记得的旋律。
+
+[你回忆起什么了吗？]`,
+    options: [
+      { label: '🎵 跟着声音走', next: 'church_reveal' },
+      { label: '↩ 原路返回隧道口', next: 'industrial_zone' }
+    ]
+  },
+
+  'railway_edge2': {
+    title: '再次来到铁路边',
+    folder: '55-铁路边',
+    text: `你再次站在铁路旁。火车已经远去，只留下渐弱的回声。
+
+铁路对面就是工业区。是时候决定你的方向了。`,
+    options: [
+      { label: '🏭 穿越铁路去工业区', next: 'industrial_zone' },
+      { label: '🏙 去市区', next: 'city_street' }
+    ]
+  },
+
+  // ===== 第四章：工业区与市区 =====
+  'industrial_zone': {
+    title: '工业废墟',
+    folder: '38-空镜远景工业区',
+    text: `工业区比你想象的更加荒凉。巨大的厂房已经废弃，破碎的窗户像空洞的眼眶。
+
+废金属散落在地上，空气中弥漫着化学品的气味。
+
+你看到远处有一个[还在运转的工厂]。`,
+    options: [
+      { label: '🏭 探索废弃厂房', next: 'factory_explore' },
+      { label: '🏙 穿过工业区去市区', next: 'city_street' },
+      { label: '🔥 查看运转的工厂', next: 'fire_scene' }
+    ]
+  },
+
+  'factory_explore': {
+    title: '废弃厂房',
+    folder: '09-空房间空洗衣房',
+    text: `厂房内部巨大而空旷。高处的天窗投下苍白的光。
+
+生产线的传送带已经静止。控制面板上覆盖着灰尘。
+
+你发现了一个[储物柜]——锁已经锈坏了。`,
+    options: [
+      { label: '🔓 撬开储物柜', next: 'locker_find' },
+      { label: '🚶 离开厂房', next: 'industrial_zone' }
+    ]
+  },
+
+  'locker_find': {
+    title: '储物柜',
+    folder: '37-拔卡',
+    text: `你撬开了储物柜。里面有几样东西：
+
+- 一件工作服，口袋里有[一张员工卡]
+- 一把[信号枪]
+- 一份地图，标注了[教堂]的位置`,
+    options: [
+      { label: '💳 拿走员工卡', next: 'industrial_zone', action: () => addItem('员工卡') },
+      { label: '🔫 拿走信号枪', next: 'industrial_zone', action: () => addItem('信号枪') },
+      { label: '🗺 研究地图', next: 'church_map' }
+    ]
+  },
+
+  'church_map': {
+    title: '地图',
+    folder: '62-打字搜索',
+    text: `地图上标注了几个重要地点：实验室、公园、铁路、工厂——和一座教堂。
+
+教堂被用红笔圈了出来，旁边写着："最终的锚点"。
+
+你已经去过公园和铁路了。下一个目标很明确。`,
+    options: [
+      { label: '⛪ 前往教堂', next: 'church_reveal' },
+      { label: '🔥 先去查看运转的工厂', next: 'fire_scene' }
+    ]
+  },
+
+  'fire_scene': {
+    title: '火光',
+    folder: '18-火音效',
+    text: `你靠近那个还在运转的工厂。橙色的火光从破碎的窗户中透出。
+
+有人在这里。你听到[铁锤敲击铁砧]的声音。
+
+门口堆满了[废弃的易拉罐]。`,
+    options: [
+      { label: '🔥 走进工厂查看', next: 'fire_inside' },
+      { label: '🥫 踢开易拉罐堆', next: 'can_kick' }
+    ]
+  },
+
+  'can_kick': {
+    title: '踢开易拉罐',
+    folder: '06-易拉罐落地',
+    text: `你一脚踢开了那堆易拉罐。金属罐子在地上滚动、碰撞，发出刺耳的声响。
+
+声音在空旷的工业区回荡。
+
+门里走出一个人——一个穿着工作服的老人。`,
+    options: [
+      { label: '💬 与他对话', next: 'old_man' },
+      { label: '⚠ 保持警惕', next: 'fire_inside' }
+    ]
+  },
+
+  'old_man': {
+    title: '守火人',
+    folder: '24-继续烧火',
+    text: `老人看着你，眼中没有惊奇，似乎早就知道你会来。
+
+"你终于来了。"他说。
+"我是这个实验的——看守者。你的记忆碎片分散在整个声景中。"
+"火、水、风、铁——每一个元素对应一段记忆。"
+"你想要找回全部吗？"
+
+他指向炉火。`,
+    options: [
+      { label: '🔥 把手伸进火中', next: 'fire_memory', action: () => damage(20) },
+      { label: '💧 告诉他你想先去水域', next: 'water_direction' },
+      { label: '❌ 拒绝，继续自己的探索', next: 'city_street' }
+    ]
+  },
+
+  'fire_memory': {
+    title: '火的记忆',
+    folder: '67-烧火',
+    text: `火焰舔过你的皮肤——但没有疼痛。
+
+你看到了一段记忆：一个[煎蛋的早晨]，阳光洒在厨房的地板上。有人在哼歌。那是——那是你的母亲。
+
+你从未有过这段记忆。或者说，你曾经有过，但被夺走了。
+
+当你收回手，你的掌心多了一个[烧灼的印记]。`,
+    options: [
+      { label: '💧 继续旅程，前往水域', next: 'water_direction', action: () => addItem('火之印记') },
+      { label: '🏙 去市区', next: 'city_street' }
+    ]
+  },
+
+  'water_direction': {
+    title: '水域的方向',
+    folder: '25-水波',
+    text: `老人指向东方："那边，有一个游泳馆。水下的世界会给你另一段记忆。"
+
+"但要小心——[水下的寂静]比黑暗更难承受。"`,
+    options: [
+      { label: '🏊 前往游泳馆', next: 'pool_entrance' }
+    ]
+  },
+
+  // ===== 第五章：市区 =====
+  'city_street': {
+    title: '市区街道',
+    folder: '16-密集人流外景人行道',
+    text: `你走进了市区。街上[人来人往]——但所有人都面无表情，像是行走的躯壳。
+
+没有人看你。没有人说话。这个城市在沉默中运转。
+
+你看到一个[电扶梯]通向地下的地铁站。
+路边有一家[刺青店]，霓虹招牌闪烁着。`,
+    options: [
+      { label: '⬇ 乘坐电扶梯下去', next: 'escalator_down' },
+      { label: '🖋 走进刺青店', next: 'tattoo_shop' },
+      { label: '🏊 寻找游泳馆', next: 'pool_entrance' }
+    ]
+  },
+
+  'escalator_down': {
+    title: '电扶梯',
+    folder: '60-空镜电扶梯',
+    text: `你站在电扶梯上，缓缓下降。机械的嗡鸣声在通道中回荡。
+
+地下车站空旷而冷清。一张长椅上，有人在[看手机]。`,
+    options: [
+      { label: '📱 与那个人搭话', next: 'phone_person' },
+      { label: '↩ 返回地面', next: 'city_street' }
+    ]
+  },
+
+  'phone_person': {
+    title: '打电动的人',
+    folder: '53-手机打电动',
+    text: `那是一个年轻人，正在专心地玩手机游戏。
+
+他头也不抬地说："你也迷路了吗？这个城市，进来容易出去难。"
+
+"不过我知道一条路——穿过[下雪的街道]，可以通到水域那边。"`,
+    options: [
+      { label: '❄ 去寻找那条雪街', next: 'snowy_street' },
+      { label: '🏊 直接去游泳馆', next: 'pool_entrance' }
+    ]
+  },
+
+  'snowy_street': {
+    title: '下雪的街道',
+    folder: '17-下雪街头安静',
+    text: `你找到了那条街。雪花正从灰白的天空中[静静飘落]。
+
+街道很安静，只有你的[脚步声]在雪地上发出轻柔的嘎吱声。
+
+街的尽头，你看到了[游泳馆的轮廓]。`,
+    options: [
+      { label: '🏊 走进游泳馆', next: 'pool_entrance' }
+    ]
+  },
+
+  'tattoo_shop': {
+    title: '刺青店',
+    folder: '39-刺青然后特写',
+    text: `刺青店里弥漫着消毒水和墨水的气味。墙上挂满了纹身图案——很多都是[音波波形]。
+
+店主抬起头："你是实验对象，对吧？我可以把那些声音刻在你的皮肤上——这样你就不会忘记了。"
+
+她指了指一把椅子。`,
+    options: [
+      { label: '💉 接受刺青', next: 'tattoo_done', action: () => { damage(10); addItem('音波刺青'); } },
+      { label: '🚪 婉拒并离开', next: 'city_street' }
+    ]
+  },
+
+  'tattoo_done': {
+    title: '音波刺青',
+    folder: '39-刺青然后特写',
+    text: `针刺入皮肤的感觉出乎意料地清晰。疼痛让一切变得更加真实。
+
+你的手臂上多了一个纹身——一条声波图案。
+
+店主说："这是你的第一个声音的频率。它会引导你找到其余的。"
+
+你感到手臂微微发热。`,
+    options: [
+      { label: '🏊 前往游泳馆', next: 'pool_entrance' }
+    ]
+  },
+
+  // ===== 第六章：水域 =====
+  'pool_entrance': {
+    title: '游泳馆',
+    folder: '56-游泳馆空镜',
+    text: `游泳馆的大门虚掩着。推开门，消毒水的气味扑面而来。
+
+巨大的泳池空空荡荡，水面平静如镜。天窗投下的光在水面上形成跳动的光斑。
+
+你能听到[水循环系统]的低鸣。`,
+    options: [
+      { label: '🏊 跳入水中', next: 'dive_swim' },
+      { label: '🚶 沿着池边走一圈', next: 'pool_walk' }
+    ]
+  },
+
+  'pool_walk': {
+    title: '沿着池边',
+    folder: '25-水波',
+    text: `你沿着泳池边缘慢慢走。水面随着你的脚步轻轻[泛起涟漪]。
+
+池底有什么东西在闪光。你看不清那是什么。
+
+要看清它，你必须[潜入水中]。`,
+    options: [
+      { label: '🏊 跳入水中查看', next: 'dive_swim' },
+      { label: '↩ 回到市区', next: 'city_street' }
+    ]
+  },
+
+  'dive_swim': {
+    title: '跳水',
+    folder: '13-跳水游',
+    text: `你深吸一口气，纵身跳入泳池。
+
+冰冷的水瞬间包裹了你。但你没有挣扎——你发现自己[游得比想象中更好]。
+
+你的身体仿佛记得如何游泳，即使你的大脑不记得。
+
+你向池底的光亮游去。`,
+    options: [
+      { label: '🌊 继续下潜', next: 'underwater_realm' }
+    ]
+  },
+
+  'underwater_realm': {
+    title: '水下世界',
+    folder: '72-水下空镜',
+    text: `水下的一切都变得缓慢而安静。
+
+你能听到的只有[自己的心跳]和水流的声音。
+
+池底的发光物是一个[玻璃瓶]，里面装满了发光的液体——和你在公园找到的一样。旁边还有一管[泡腾片]。`,
+    options: [
+      { label: '🧪 将泡腾片丢入瓶中', next: 'tablet_drop' },
+      { label: '🏊 浮出水面', next: 'surface_emerge' }
+    ]
+  },
+
+  'tablet_drop': {
+    title: '泡腾片入水',
+    folder: '73-泡腾片丢进水里',
+    text: `你将泡腾片丢入玻璃瓶中。
+
+[气泡翻涌]，液体开始剧烈反应——然后慢慢平静下来，变成了一种清澈的、发着微光的液体。
+
+瓶身上浮现出一行字："记忆溶液已完成。饮用以恢复。"
+`,
+    options: [
+      { label: '🧪 喝下记忆溶液', next: 'drink_memory' },
+      { label: '🏊 先浮出水面', next: 'surface_emerge' }
+    ]
+  },
+
+  'drink_memory': {
+    title: '记忆恢复',
+    folder: '74-泡腾片溶解',
+    text: `你拔开瓶塞，将液体一饮而尽。
+
+一瞬间，[记忆如潮水般涌来]。
+
+你记起了——你是一名声学研究员。你自愿参与了"回声实验"，研究声音如何存储和恢复记忆。实验出了差错，你的记忆被分散到了数百个声音片段中。
+
+现在，你已经收集了足够的碎片。但还有最后一块——[最关键的一块]——藏在教堂里。`,
+    options: [
+      { label: '⛪ 前往教堂', next: 'church_reveal', action: () => { heal(50); addItem('记忆溶液'); } }
+    ]
+  },
+
+  'surface_emerge': {
+    title: '浮出水面',
+    folder: '33-游泳',
+    text: `你浮出水面，大口呼吸。
+
+水珠从你脸上滑落。你感到身体变得轻盈了——仿佛卸下了什么重担。
+
+[雨伞上的水滴]滴落在你身旁的地板上。一个穿着雨衣的人站在池边。`,
+    options: [
+      { label: '☂ 与陌生人对话', next: 'umbrella_person' }
+    ]
+  },
+
+  'umbrella_person': {
+    title: '撑伞人',
+    folder: '71-撑雨伞滴水',
+    text: `陌生人递给你一把伞。
+
+"教堂在等你。"她说。"那个[钢琴的音符]——那是实验的启动信号。按响它，一切都会结束。"
+
+或者重新开始。`,
+    options: [
+      { label: '⛪ 前往教堂', next: 'church_reveal' }
+    ]
+  },
+
+  // ===== 第七章：教堂（高潮） =====
+  'church_reveal': {
+    title: '教堂',
+    folder: '63-教堂空镜',
+    text: `教堂矗立在一片荒野中。彩色玻璃窗在阴天里仍然透着神秘的光。
+
+你推开门。里面空无一人，但你能感觉到[某种存在]。
+
+在祭坛上，一架古老的[钢琴]静静地等待。
+
+旁边有一个[铁罐发条装置]，齿轮仍在轻微转动。`,
+    options: [
+      { label: '🎹 走向钢琴', next: 'piano_scene' },
+      { label: '⚙ 检查发条装置', next: 'windup_device' }
+    ]
+  },
+
+  'windup_device': {
+    title: '发条装置',
+    folder: '08-铁罐发条',
+    text: `你靠近那个铁制的发条装置。它由精密的齿轮构成，发出轻微的[滴答声]。
+
+旁边有一张说明书："共鸣发条——将声音频率转化为记忆脉冲。转动发条以激活。"
+
+你用尽全力转动发条。`,
+    options: [
+      { label: '⚙ 继续转紧发条', next: 'windup_continue' }
+    ]
+  },
+
+  'windup_continue': {
+    title: '发条转动',
+    folder: '26-发条继续转',
+    text: `齿轮开始加速转动。整个教堂微微震动。
+
+祭坛上的钢琴[自动按下了一个键]——一个深沉的低音。
+
+那个音符穿透了你的全身。你感觉有什么东西在你的意识深处被[解锁了]。`,
+    options: [
+      { label: '🎹 走近钢琴', next: 'piano_scene' }
+    ]
+  },
+
+  'piano_scene': {
+    title: '最后的音符',
+    folder: '07-钢琴按了一个键',
+    text: `你坐在钢琴前。琴键冰凉而光滑。
+
+你只需要按下一个键。就一个。
+
+哪些记忆会回来？哪些会永远消失？你准备好了吗？`,
+    options: [
+      { label: '🎵 按下琴键', next: 'ending_choice1' },
+      { label: '🤔 犹豫……也许应该再想想', next: 'hesitate' }
+    ]
+  },
+
+  'hesitate': {
+    title: '犹豫',
+    folder: '32-陀螺滚',
+    text: `你犹豫了。
+
+在教堂的角落里，你发现了一个[陀螺]——孤零零地在地上旋转。
+
+它旋转的方式让你想起了什么——关于时间、关于循环、关于[无法逃脱的命运]。`,
+    options: [
+      { label: '🎵 下定决心，按下琴键', next: 'ending_choice1' },
+      { label: '🏃 逃出教堂', next: 'escape_church' }
+    ]
+  },
+
+  'escape_church': {
+    title: '逃出教堂',
+    folder: '02-风里飘气球',
+    text: `你冲出教堂的大门。
+
+外面[气球在风中飘动]——鲜艳的红色，在灰白的天空下格外扎眼。
+
+气球飘向远方，越来越小，最终消失在[灰蒙的天空]中。`,
+    options: [
+      { label: '🎵 也许应该回去按那个琴键', next: 'piano_scene' },
+      { label: '🌫 走向远方', next: 'ending_wander' }
+    ]
+  },
+
+  // ===== 终章：结局 =====
+  'ending_choice1': {
+    title: '按下琴键',
+    folder: '07-钢琴按了一个键',
+    text: `你的手指落下。
+
+琴键发出[一声清脆的鸣响]。整个教堂开始震动。
+
+记忆如洪水般涌入——
+
+你记起了一切。你是谁。你为什么在这里。实验的全貌。
+
+现在你面临一个选择：回到现实世界，还是留在这个声音构成的迷宫中？`,
+    options: [
+      { label: '🏠 回到现实', next: 'ending_return' },
+      { label: '🌀 留在这个世界', next: 'ending_stay' }
+    ]
+  },
+
+  'ending_return': {
+    title: '回到现实',
+    folder: '50-天空空镜',
+    text: `你选择了回归。
+
+周围的世界开始[溶解]。教堂的墙壁变成半透明的，再变成光的粒子。
+
+你感到自己在下坠——或者上升？方向失去了意义。
+
+然后——
+
+[场记板合上的声音。]
+
+你睁开眼睛。实验室的白色天花板。头顶的荧光灯。旁边的心率监测仪。
+
+"他醒了！"有人喊道。
+
+实验结束了。你带着所有的记忆，回到了现实。
+
+[完]`,
+    options: [
+      { label: '🔄 重新开始', next: 'start' }
+    ]
+  },
+
+  'ending_stay': {
+    title: '留在声景中',
+    folder: '27-空镜灰蒙天空',
+    text: `你选择了留下。
+
+这个世界是由声音构成的——[永不终结的交响乐]。你将成为它的一部分，一个永恒的回声。
+
+你的身体开始[变成半透明的]，然后化作无数声音的碎片——
+
+风声、水滴声、键盘声、心跳声——它们交织在一起，在[灰色的天空]下永恒回荡。
+
+你自由了。以声音的形式。
+
+[完]`,
+    options: [
+      { label: '🔄 重新开始', next: 'start' }
+    ]
+  },
+
+  'ending_wander': {
+    title: '无尽的旅程',
+    folder: '04-风里飘气球远了',
+    text: `你选择离开教堂，走向未知。
+
+气球已经消失在远方。你走在空无一人的荒野上。
+
+没有目的地。没有终点。只有[永恒的风声]和你的脚步声。
+
+也许有一天，你会找到另一个路口。也许不会。
+
+但你已经学会了一件事——在寂静中倾听回声。
+
+[未完……]`,
+    options: [
+      { label: '🔄 重新开始', next: 'start' }
+    ]
+  },
+
+  // ===== 死亡 =====
+  'death': {
+    title: '消逝',
+    folder: '76-结尾黑幕',
+    text: `你的生命已经耗尽。
+
+世界在你眼前逐渐[暗去]。声音一个一个地消失。
+
+最后剩下的，只有[你自己的心跳]——然后连那也归于寂静。
+
+[你已死亡]`,
+    options: [
+      { label: '🔄 重新开始', next: 'start' }
+    ]
+  }
+};
+
+// ==================== 启动 ====================
+function restartGame() {
+  stopAudio();
+  audioCache = {};
+  gameState = { hp: 100, inventory: [], steps: 0, visited: {}, audioPattern: null };
+  updateStatus();
+  goToScene('start');
+}
+
+// Initialize on page load
+window.addEventListener('DOMContentLoaded', () => {
+  updateStatus();
+  goToScene('start');
+});
+
+// Handle page unload
+window.addEventListener('beforeunload', () => stopAudio());
+</script>
+</body>
+</html>
